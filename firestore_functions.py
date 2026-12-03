@@ -1,10 +1,39 @@
 import re
+import time
 import streamlit as st
 import pandas as pd
 import os
 import json
 import firebase_admin
 from firebase_admin import credentials, firestore
+
+# 🔧 เพิ่ม: ค่าคงที่กลางสำหรับการเขียนเป็นก้อน (batch) — Firestore จำกัดสูงสุด 500 operation ต่อ
+# batch เดียว ตั้งไว้ที่ขอบบนนี้ตรงๆ (ไม่เผื่อ margin เหมือนเดิมที่ใช้ 400) เพราะแต่ละ batch ในไฟล์นี้
+# มีแค่ operation ประเภทเดียว (set หรือ delete หรือ update) ไม่เคยผสมกับ operation อื่นในก้อนเดียวกัน
+# ส่วน timeout/retry กันเคส network ช้าหรือหลุดกลางทางที่ทำให้ job ค้างไม่ยอม fail (เช่นที่เคยเกิดกับ
+# daily_scan.py ค้างเกิน 30 นาที) — retry จำกัดจำนวนครั้งเสมอ ไม่ retry ไม่จำกัด
+_FIRESTORE_BATCH_LIMIT = 500
+_FIRESTORE_BATCH_TIMEOUT_SEC = 30
+_FIRESTORE_BATCH_MAX_RETRIES = 3
+
+
+def _commit_batch_with_retry(batch, timeout=_FIRESTORE_BATCH_TIMEOUT_SEC,
+                              max_retries=_FIRESTORE_BATCH_MAX_RETRIES):
+    """
+    เรียก batch.commit() พร้อม timeout และ retry จำนวนจำกัด (ไม่ retry ไม่จำกัดครั้ง กัน job ค้าง
+    ไปเรื่อยๆ ถ้า Firestore ตอบช้า/หลุดกลางทาง) ถ้าครบจำนวนครั้งแล้วยังไม่สำเร็จ ให้ raise exception
+    ตัวล่าสุดออกไปให้ผู้เรียกจัดการต่อ (ส่วนใหญ่ถูก try/except ครอบไว้อีกชั้นที่ระดับฟังก์ชันบน)
+    """
+    last_err = None
+    for attempt in range(1, max_retries + 1):
+        try:
+            return batch.commit(timeout=timeout)
+        except Exception as e:
+            last_err = e
+            if attempt < max_retries:
+                print(f"⚠️ batch.commit() ไม่สำเร็จ (ครั้งที่ {attempt}/{max_retries}): {e} — ลองใหม่...")
+                time.sleep(min(2 ** attempt, 10))  # exponential backoff สั้นๆ (2s, 4s, 8s สูงสุด 10s)
+    raise last_err
 
 
 # 🔧 แก้บั๊ก: ค่าตัวเลขที่มาจาก pandas/numpy (เช่น np.int64, np.float64 จาก .sum()/.iloc[]) เขียนลง
@@ -189,22 +218,68 @@ class FirestoreWorksheet:
         return _txn(self._client.transaction())
 
     def _commit_in_batches(self, doc_data_by_ref):
-        """เขียนหลาย document พร้อมกันเป็นก้อนๆ ละไม่เกิน 400 (Firestore จำกัดสูงสุด 500 ต่อ batch)
-        แทนการ .set() ทีละ document ทีละ round-trip เหมือนเดิม"""
+        """เขียนหลาย document พร้อมกันเป็นก้อนๆ ละไม่เกิน 500 (ขีดจำกัดสูงสุดของ Firestore ต่อ batch)
+        แทนการ .set() ทีละ document ทีละ round-trip เหมือนเดิม — แต่ละก้อนมี timeout + retry จำกัด
+        จำนวนครั้ง (ดู _commit_batch_with_retry) กัน job ค้างถ้า network ช้า/หลุดกลางทาง"""
         items = list(doc_data_by_ref.items())
-        for i in range(0, len(items), 400):
+        for i in range(0, len(items), _FIRESTORE_BATCH_LIMIT):
             batch = self._client.batch()
-            for ref, data in items[i:i + 400]:
+            for ref, data in items[i:i + _FIRESTORE_BATCH_LIMIT]:
                 batch.set(ref, data)
-            batch.commit()
+            _commit_batch_with_retry(batch)
 
     def _delete_all_docs(self):
         refs = [d.reference for d in self._collection.stream()]
-        for i in range(0, len(refs), 400):  # Firestore batch จำกัดสูงสุด 500 การเขียนต่อ batch
+        for i in range(0, len(refs), _FIRESTORE_BATCH_LIMIT):
             batch = self._client.batch()
-            for ref in refs[i:i + 400]:
+            for ref in refs[i:i + _FIRESTORE_BATCH_LIMIT]:
                 batch.delete(ref)
-            batch.commit()
+            _commit_batch_with_retry(batch)
+
+    def update_cells_batch(self, cell_updates):
+        """
+        🆕 อัปเดตหลายเซลล์ (อาจกระจายอยู่หลายแถว) ในการเขียนครั้งเดียวเป็นก้อนๆ (batch) แทนการเรียก
+        update_cell() ทีละเซลล์ — รับ list ของ (row, col, value) (เลขแถว/คอลัมน์แบบเดียวกับ
+        update_cell()) คืนค่าจำนวนเซลล์ที่อัปเดตสำเร็จ
+        🔧 แก้บั๊ก (ประสิทธิภาพ): update_cell() เดิมเรียก self._fetch_rows() (อ่านทั้ง collection สด
+        ทุกครั้ง ไม่ผ่าน cache) ใหม่ทุกครั้งที่ถูกเรียก 1 เซลล์ ถ้ามี N เซลล์ที่ต้องอัปเดต (เช่น
+        resolve_pending_signals() ที่อัปเดต Return_30D/60D/90D ของหลายแถวพร้อมกัน) จะกลายเป็นอ่านทั้ง
+        collection ซ้ำ N ครั้ง + เขียนทีละ round-trip อีก N ครั้ง — ถ้า Signal_History สะสมมาหลายพัน
+        แถว นี่คือสาเหตุหลักที่ทำให้ job ค้างนานผิดปกติ ตอนนี้อ่านครั้งเดียว (fetch_rows ครั้งเดียว)
+        แล้วรวมเป็น batch.update() (อัปเดตเฉพาะ field ที่ระบุ ไม่ใช่ batch.set() ที่จะเขียนทับทั้ง
+        document) ก้อนละไม่เกิน 500 พร้อม timeout/retry เหมือน _commit_in_batches()
+        """
+        if not cell_updates:
+            return 0
+        rows = self._fetch_rows()
+        columns = self._get_columns()
+
+        updates_by_doc_id = {}
+        for row, col, value in cell_updates:
+            idx = row - 2
+            if idx < 0 or idx >= len(rows):
+                continue
+            if col < 1 or col > len(columns):
+                continue
+            field_name = columns[col - 1]
+            doc_id = rows[idx]['doc_id']
+            updates_by_doc_id.setdefault(doc_id, {})[field_name] = _to_firestore_safe(value)
+
+        if not updates_by_doc_id:
+            return 0
+
+        items = list(updates_by_doc_id.items())
+        updated = 0
+        for i in range(0, len(items), _FIRESTORE_BATCH_LIMIT):
+            batch = self._client.batch()
+            chunk = items[i:i + _FIRESTORE_BATCH_LIMIT]
+            for doc_id, fields in chunk:
+                batch.update(self._collection.document(doc_id), fields)
+            _commit_batch_with_retry(batch)
+            updated += len(chunk)
+
+        self._invalidate_cache()
+        return updated
 
     @classmethod
     def _col_to_idx(cls, letters):

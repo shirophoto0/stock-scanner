@@ -488,6 +488,24 @@ def check_watchlist_price_alerts_realtime(spreadsheet_name):
     return _check_watchlist_with_price_map(spreadsheet_name, price_map)
 
 
+def _batch_update_cells(sheet, cell_updates):
+    """
+    🆕 อัปเดตหลายเซลล์พร้อมกันในคำขอเดียว (ลด round-trip) แทนการเรียก sheet.update_cell() ทีละเซลล์
+    ทีละรอบ — ใช้ได้ทั้ง 2 กรณี: Firestore (ผ่าน FirestoreWorksheet.update_cells_batch() ที่เพิ่ม
+    ใหม่ — batch write สูงสุด 500 ต่อครั้ง พร้อม timeout/retry จำกัดจำนวนครั้ง ดู firestore_functions.py)
+    และ Google Sheets จริงผ่าน gspread (ผ่าน sheet.update_cells() ซึ่งเป็น batch API ของ gspread เอง
+    อยู่แล้ว 1 ชีต = 1 HTTP call เสมอไม่ว่าจะกี่เซลล์)
+    รับ cell_updates เป็น list ของ (row, col, value) คืนค่าจำนวนเซลล์ที่อัปเดต (0 ถ้าไม่มีอะไรให้ทำ)
+    """
+    if not cell_updates:
+        return 0
+    if hasattr(sheet, 'update_cells_batch'):
+        return sheet.update_cells_batch(cell_updates)
+    cell_list = [gspread.Cell(row, col, value) for row, col, value in cell_updates]
+    sheet.update_cells(cell_list)
+    return len(cell_list)
+
+
 def _check_sl_tp_with_price_map(spreadsheet_name, price_map):
     """
     🔧 ฟังก์ชันกลางสำหรับเช็ค SL/TP โดยรับ price_map (dict {ticker: ราคา}) มาโดยตรง แยกออกมา
@@ -509,6 +527,12 @@ def _check_sl_tp_with_price_map(spreadsheet_name, price_map):
 
     def _col_index(col_name):
         return headers.index(col_name) + 1 if col_name in headers else None
+
+    # 🔧 แก้บั๊ก (ประสิทธิภาพ): เดิมเรียก sheet.update_cell() ทันทีทีละแถวที่เจอ SL/TP ทำให้ถ้า
+    # Firestore ต้องอ่านทั้ง collection ใหม่ทุกครั้งที่เรียก (ดู update_cell() ใน
+    # firestore_functions.py) ยิ่งพอร์ตใหญ่/แจ้งเตือนหลายตัวพร้อมกันยิ่งช้า ตอนนี้เก็บ (row, col,
+    # value) ไว้ก่อน แล้วเขียนรวมเป็น batch เดียวท้ายฟังก์ชันผ่าน _batch_update_cells()
+    cell_updates = []
 
     for idx, row in enumerate(records):
         ticker = str(row.get('หุ้น', '')).strip().upper()
@@ -539,7 +563,7 @@ def _check_sl_tp_with_price_map(spreadsheet_name, price_map):
                     })
                     _c = _col_index('sl_alert_sent')
                     if _c:
-                        sheet.update_cell(idx + 2, _c, "TRUE")
+                        cell_updates.append((idx + 2, _c, "TRUE"))
             except (ValueError, TypeError):
                 pass
 
@@ -557,10 +581,11 @@ def _check_sl_tp_with_price_map(spreadsheet_name, price_map):
                     })
                     _c = _col_index('tp_alert_sent')
                     if _c:
-                        sheet.update_cell(idx + 2, _c, "TRUE")
+                        cell_updates.append((idx + 2, _c, "TRUE"))
             except (ValueError, TypeError):
                 pass
 
+    _batch_update_cells(sheet, cell_updates)
     return triggered
 
 
@@ -2674,8 +2699,15 @@ def resolve_pending_signals(spreadsheet_name):
             yf_tickers = [f"{t}.BK" for t in tickers_list]
             raw_data = yf.download(yf_tickers, period="1y", group_by='ticker', threads=True)
 
-            updated_count = 0
             col_index_map = {30: 5, 60: 6, 90: 7}  # ตำแหน่งคอลัมน์ Return_30D/60D/90D (นับจาก 1)
+
+            # 🔧 แก้บั๊ก (ประสิทธิภาพ — สาเหตุหลักที่ job ค้างนานผิดปกติหลังย้ายไป Firestore): เดิม
+            # เรียก sheet.update_cell() ทันทีทุกครั้งที่เจอช่องที่ต้องอัปเดต ซึ่งแต่ละครั้งต้องอ่าน
+            # ทั้ง collection Signal_History ใหม่สดๆ (ดู update_cell() ใน firestore_functions.py —
+            # ไม่ผ่าน cache เพราะต้องหาตำแหน่งแถวก่อนเขียน) ถ้ามีหลายร้อย/หลายพันแถวสะสมมา และมีหลาย
+            # ช่องรอผล (Return_30D/60D/90D) พร้อมกัน จะกลายเป็นอ่านทั้ง collection ซ้ำซากหลายสิบ-หลาย
+            # ร้อยรอบ ตอนนี้เก็บ (row, col, value) ไว้ก่อน แล้วเขียนรวมเป็น batch เดียวท้ายฟังก์ชัน
+            cell_updates = []
 
             for idx, row, signal_date, needs in rows_needing_update:
                 ticker = str(row.get('Ticker', '')).strip()
@@ -2707,12 +2739,9 @@ def resolve_pending_signals(spreadsheet_name):
                         continue  # ยังไม่ถึงวันซื้อขายที่มีราคาหลังจากวันเป้าหมาย รอรอบถัดไป
                     price_at_target = float(future_prices.iloc[0])
                     pct_return = ((price_at_target - price_at_signal) / price_at_signal) * 100
-                    try:
-                        sheet.update_cell(idx + 2, col_index_map[days], round(pct_return, 2))
-                        updated_count += 1
-                    except Exception:
-                        pass
+                    cell_updates.append((idx + 2, col_index_map[days], round(pct_return, 2)))
 
+            updated_count = _batch_update_cells(sheet, cell_updates)
             return updated_count
         except Exception as e:
             print(f"⚠️ อัปเดตผลตอบแทนสัญญาณเก่าไม่สำเร็จ (ไม่กระทบการทำงานหลัก): {e}")

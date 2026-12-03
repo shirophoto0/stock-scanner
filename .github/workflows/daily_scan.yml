@@ -9,6 +9,10 @@ on:
 jobs:
   build:
     runs-on: ubuntu-latest
+    # 🔧 เพิ่ม timeout-minutes: ปกติรันจริงแค่ 4-6 นาที แต่เคยเจอ step "Run Scan Script" ค้างเกิน
+    # 30 นาทีหลังย้ายไป Firestore (ดูรายละเอียดที่ comment ท้าย daily_scan.py) ตั้งเพดานไว้ 15 นาที
+    # กันไม่ให้ค้างกินโควต้า GitHub Actions ฟรีทั้งเดือนไปกับรันเดียว — ถ้าเกิน job จะถูก fail ทันที
+    timeout-minutes: 15
     steps:
       - name: Checkout code
         uses: actions/checkout@v3

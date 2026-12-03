@@ -22,9 +22,12 @@
 # ได้ตามปกติ แค่ไม่ส่งแจ้งเตือนให้บัญชีที่ยังไม่พร้อม)
 # =============================================================
 import os
+import sys
+from datetime import datetime
 import numpy as np
 import pandas as pd
 import streamlit as st
+import firebase_admin
 from backend_functions import (
     load_and_calculate_stock_data_optimized,
     get_gsheet_client,
@@ -36,6 +39,41 @@ from backend_functions import (
     resolve_pending_signals,
     cleanup_old_signals,
 )
+
+
+# 🆕 เพิ่ม print พร้อมเวลาที่จุดสำคัญของสคริปต์ — ตั้งแต่เจอปัญหา step "Run Scan Script" บน GitHub
+# Actions ค้างนานเกินปกติ (>30 นาที ทั้งที่ปกติ 4-6 นาที) ใช้ timestamp พวกนี้เทียบ log เพื่อหาว่า
+# เวลาไปหมดที่ขั้นไหนกันแน่ (ดาวน์โหลด/คำนวณ, ส่ง Telegram, เขียน Firestore, หรือหลังจบงานแล้วแต่
+# โปรเซสไม่ยอม exit)
+def _ts():
+    return datetime.now().strftime('%H:%M:%S')
+
+
+def cleanup_connections():
+    """
+    🆕 ปิดการเชื่อมต่อ Firebase/Firestore ให้ชัดเจนก่อนออกจากโปรแกรม — เพิ่มเข้ามาเพราะสงสัยว่า
+    gRPC channel/thread เบื้องหลังของ firebase-admin SDK (เปิดไว้ตอน get_firestore_client() /
+    ตอนทำ transaction ใน _reserve_seq_range()) อาจไม่ยอมปิดเองหลังสคริปต์ทำงานเสร็จ ทำให้โปรเซส
+    Python ค้างไม่ยอม exit (ทั้งที่ print "จบการทำงาน" ไปแล้ว และ Telegram ก็ส่งสำเร็จแล้ว) —
+    delete_app() ปิด gRPC channel ของแต่ละ Firebase app ที่เคย initialize_app() ไว้ (ผ่าน
+    get_firestore_client() ใน firestore_functions.py ซึ่งใช้ @st.cache_resource แคชไว้ตัวเดียว
+    ใช้ร่วมกันทุกสเปรดชีตในสคริปต์นี้อยู่แล้ว ปิดครั้งเดียวพอ)
+    ถ้าไม่ได้ใช้ Firestore เลย (FIRESTORE_ENABLED_SHEETS ไม่ได้ตั้งค่า) firebase_admin._apps จะ
+    ว่างเปล่า ฟังก์ชันนี้จะไม่ทำอะไรเลย (ไม่ error)
+    """
+    print(f"🔌 [{_ts()}] กำลังปิดการเชื่อมต่อ Firebase/Firestore ก่อนออกจากโปรแกรม...")
+    try:
+        apps = list(firebase_admin._apps.values())
+        if not apps:
+            print(f"ℹ️ [{_ts()}] ไม่มี Firebase app ที่เปิดอยู่ (ไม่ได้ใช้ Firestore รอบนี้) ข้ามขั้นนี้")
+            return
+        for app in apps:
+            firebase_admin.delete_app(app)
+        print(f"✅ [{_ts()}] ปิดการเชื่อมต่อ Firebase สำเร็จ ({len(apps)} app)")
+    except Exception as e:
+        # ไม่กระทบผลลัพธ์ที่บันทึก/ส่งไปแล้วก่อนหน้านี้ แค่ปิด connection ไม่สำเร็จเฉยๆ
+        print(f"⚠️ [{_ts()}] ปิดการเชื่อมต่อ Firebase ไม่สำเร็จ (ไม่กระทบผลลัพธ์ที่ทำไปแล้ว): {e}")
+
 
 # รายชื่อ Google Sheet (ของแต่ละคน) ที่ต้องการบันทึกผลสแกนลงไป
 # ข้อมูลตลาดหุ้นเหมือนกันทุกบัญชี จึงบันทึกซ้ำให้ครบทุกชื่อในลิสต์นี้
@@ -253,52 +291,61 @@ def send_daily_alert(df_result, notable):
 
 
 def main():
-    print("🔄 เริ่มสแกนข้อมูลหุ้นทั้งหมด...")
+    print(f"🔄 [{_ts()}] เริ่มสแกนข้อมูลหุ้นทั้งหมด...")
     df_result = load_and_calculate_stock_data_optimized()
 
     if df_result is None or df_result.empty:
-        print("❌ สแกนไม่สำเร็จ หรือไม่มีข้อมูลหุ้นเลย ยกเลิกการบันทึก")
+        print(f"❌ [{_ts()}] สแกนไม่สำเร็จ หรือไม่มีข้อมูลหุ้นเลย ยกเลิกการบันทึก")
         return
 
-    print(f"📊 สแกนสำเร็จ {len(df_result)} ตัว กำลังบันทึกลง {len(TARGET_SPREADSHEETS)} ชีต...")
+    print(f"📊 [{_ts()}] ดาวน์โหลด+คำนวณเสร็จแล้ว {len(df_result)} ตัว กำลังบันทึกลง {len(TARGET_SPREADSHEETS)} ชีต...")
 
     # 🔧 สำคัญ: ต้องหาหุ้นเด่นใหม่ "ก่อน" ที่จะเขียนทับข้อมูลเก่าเท่านั้น เพราะหลังบันทึกลงชีตแล้ว
     # ข้อมูล "เมื่อวาน" จะหายไปเลย (บันทึกด้วยการเขียนทับทั้งหมด ไม่ใช่ต่อท้าย) จึงต้องคำนวณ notable
     # ก่อน save_scan_result() เสมอ
-    print("🔍 กำลังเทียบหาหุ้นที่ผ่านเกณฑ์เด่นใหม่วันนี้...")
+    print(f"🔍 [{_ts()}] กำลังเทียบหาหุ้นที่ผ่านเกณฑ์เด่นใหม่วันนี้...")
     df_old = load_previous_scan(REFERENCE_SPREADSHEET)
     notable = find_notable_stocks(df_old, df_result)
 
     send_daily_alert(df_result, notable)
+    print(f"📨 [{_ts()}] ส่งแจ้งเตือนสรุปผลสแกน + ราคาเป้าหมาย Watchlist/SL/TP ผ่าน Telegram เสร็จสิ้น")
 
     # 🆕 ระบบ Backtest — บันทึกหุ้นที่มีสัญญาณเด่นวันนี้ไว้เป็นประวัติ + เช็คผลตอบแทนของสัญญาณเก่า
     # ที่ครบกำหนด 30/60/90 วันแล้ว + ล้างข้อมูลเก่าเกิน 5 ปีทิ้ง (ใช้ REFERENCE_SPREADSHEET เป็น
     # ที่เก็บกลางเพียงที่เดียว เพราะเป็นข้อมูลตลาดหุ้นทั่วไป ไม่ใช่ข้อมูลส่วนตัวของใครคนใดคนหนึ่ง
     # เหมือนกับ StockData)
-    print("📝 กำลังบันทึกประวัติสัญญาณสำหรับ Backtest...")
+    print(f"📝 [{_ts()}] กำลังบันทึกประวัติสัญญาณสำหรับ Backtest...")
     st.session_state['active_sheet_name'] = REFERENCE_SPREADSHEET
     price_map = dict(zip(df_result['Ticker'], df_result['ราคาล่าสุด']))
     _logged = log_signal_history(REFERENCE_SPREADSHEET, notable, price_map)
-    print(f"✅ บันทึกสัญญาณใหม่ {_logged} รายการ")
+    print(f"✅ [{_ts()}] บันทึกสัญญาณใหม่ {_logged} รายการ")
 
-    print("🔄 กำลังเช็คผลตอบแทนของสัญญาณเก่าที่ครบกำหนด 30/60/90 วันแล้ว...")
+    print(f"🔄 [{_ts()}] กำลังเช็คผลตอบแทนของสัญญาณเก่าที่ครบกำหนด 30/60/90 วันแล้ว...")
     _resolved = resolve_pending_signals(REFERENCE_SPREADSHEET)
-    print(f"✅ อัปเดตผลตอบแทน {_resolved} ช่อง")
+    print(f"✅ [{_ts()}] อัปเดตผลตอบแทน {_resolved} ช่อง")
 
-    print("🧹 กำลังล้างข้อมูลสัญญาณเก่าเกิน 5 ปีทิ้ง...")
+    print(f"🧹 [{_ts()}] กำลังล้างข้อมูลสัญญาณเก่าเกิน 5 ปีทิ้ง...")
     _cleaned = cleanup_old_signals(REFERENCE_SPREADSHEET, retention_years=5)
     if _cleaned > 0:
-        print(f"✅ ลบข้อมูลเก่าเกิน 5 ปีทิ้งแล้ว {_cleaned} รายการ")
+        print(f"✅ [{_ts()}] ลบข้อมูลเก่าเกิน 5 ปีทิ้งแล้ว {_cleaned} รายการ")
 
     for spreadsheet_name in TARGET_SPREADSHEETS:
         try:
             save_scan_result(df_result, spreadsheet_name)
         except Exception as e:
             # ถ้าชีตใดชีตหนึ่งบันทึกไม่สำเร็จ ให้ข้ามไปทำชีตถัดไปต่อ ไม่ให้ทั้ง job ล้มเหลวไปด้วย
-            print(f"⚠️ บันทึกลง {spreadsheet_name} ไม่สำเร็จ: {e}")
+            print(f"⚠️ [{_ts()}] บันทึกลง {spreadsheet_name} ไม่สำเร็จ: {e}")
 
-    print("🏁 จบการทำงานสแกนหุ้นรายวัน")
+    print(f"💾 [{_ts()}] บันทึกผลสแกนลง Firestore/Google Sheets ครบทุกชีตแล้ว")
+    print(f"🏁 [{_ts()}] จบการทำงานสแกนหุ้นรายวัน")
 
 
 if __name__ == "__main__":
     main()
+    # 🆕 ปิด connection ให้ชัดเจน + sys.exit(0) ท้ายสุด — กันโปรเซส Python ไม่ยอม exit เองถ้ามี
+    # gRPC thread เบื้องหลังของ firebase-admin ค้างอยู่ (ดู comment ของ cleanup_connections()
+    # ด้านบน) sys.exit(0) บังคับให้ interpreter จบการทำงานทันทีไม่ว่า thread อื่นจะเหลืออยู่หรือไม่
+    # (0 = exit code ปกติ ไม่ถือเป็น job failed บน GitHub Actions)
+    cleanup_connections()
+    print(f"👋 [{_ts()}] ออกจากโปรแกรม (sys.exit(0))")
+    sys.exit(0)
