@@ -17,12 +17,31 @@
 # เพราะ Bot หนึ่งตัวส่งข้อความหาคนละ Chat ID ได้อยู่แล้ว)
 # =============================================================
 import os
+import sys
 import streamlit as st
+import firebase_admin
 from backend_functions import (
     check_portfolio_sl_tp_alerts_realtime,
     check_watchlist_price_alerts_realtime,
     send_telegram_message,
 )
+
+
+def cleanup_connections():
+    """
+    🆕 ปิดการเชื่อมต่อ Firebase/Firestore ให้ชัดเจนก่อนออกจากโปรแกรม (ป้องกันไว้ก่อนแบบเดียวกับ
+    daily_scan.py — ดู comment เต็มที่ cleanup_connections() ของ daily_scan.py) สคริปต์นี้รันถี่ทุก
+    15 นาที ถ้ามี gRPC thread ค้างจากรอบก่อนจะยิ่งสะสมปัญหาเร็ว จึงปิดให้ชัดเจนทุกรอบ
+    """
+    try:
+        apps = list(firebase_admin._apps.values())
+        if not apps:
+            return
+        for app in apps:
+            firebase_admin.delete_app(app)
+    except Exception as e:
+        print(f"⚠️ ปิดการเชื่อมต่อ Firebase ไม่สำเร็จ (ไม่กระทบผลลัพธ์ที่ทำไปแล้ว): {e}")
+
 
 # รายชื่อ Google Sheet (ของแต่ละคน) ที่ต้องการเช็คให้
 TARGET_SPREADSHEETS = ["MyStockData", "Nujiwealth"]
@@ -88,3 +107,6 @@ def main():
 
 if __name__ == "__main__":
     main()
+    # 🆕 ปิด connection + sys.exit(0) ท้ายสุด — ป้องกันไว้ก่อนแบบเดียวกับ daily_scan.py
+    cleanup_connections()
+    sys.exit(0)

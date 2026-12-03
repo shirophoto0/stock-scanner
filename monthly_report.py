@@ -11,7 +11,9 @@
 # ได้ตั้งค่า Chat ID จะข้ามการส่งรายงานให้บัญชีนั้นไปเงียบๆ (บัญชีอื่นยังได้รับตามปกติ)
 # =============================================================
 import os
+import sys
 import streamlit as st
+import firebase_admin
 from datetime import date
 from backend_functions import (
     get_net_worth_trend_data,
@@ -19,6 +21,22 @@ from backend_functions import (
     generate_net_worth_pdf_report,
     send_telegram_document,
 )
+
+
+def cleanup_connections():
+    """
+    🆕 ปิดการเชื่อมต่อ Firebase/Firestore ให้ชัดเจนก่อนออกจากโปรแกรม (ป้องกันไว้ก่อนแบบเดียวกับ
+    daily_scan.py — ดู comment เต็มที่ cleanup_connections() ของ daily_scan.py)
+    """
+    try:
+        apps = list(firebase_admin._apps.values())
+        if not apps:
+            return
+        for app in apps:
+            firebase_admin.delete_app(app)
+    except Exception as e:
+        print(f"⚠️ ปิดการเชื่อมต่อ Firebase ไม่สำเร็จ (ไม่กระทบผลลัพธ์ที่ทำไปแล้ว): {e}")
+
 
 TARGET_SPREADSHEETS = ["MyStockData", "Nujiwealth"]
 
@@ -86,3 +104,6 @@ def main():
 
 if __name__ == "__main__":
     main()
+    # 🆕 ปิด connection + sys.exit(0) ท้ายสุด — ป้องกันไว้ก่อนแบบเดียวกับ daily_scan.py
+    cleanup_connections()
+    sys.exit(0)

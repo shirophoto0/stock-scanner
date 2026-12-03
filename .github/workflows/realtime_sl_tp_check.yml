@@ -8,6 +8,9 @@ on:
 jobs:
   build:
     runs-on: ubuntu-latest
+    # 🔧 เพิ่ม timeout-minutes: สคริปต์นี้รันถี่ทุก 15 นาที ตั้งเพดานไว้ 10 นาที กันไม่ให้รอบที่ค้าง
+    # (ถ้ามี) ไปชนกับรอบถัดไปที่กำลังจะเริ่ม (ดูที่มาปัญหาเดียวกันที่ daily_scan.yml)
+    timeout-minutes: 10
     steps:
       - name: Checkout code
         uses: actions/checkout@v3

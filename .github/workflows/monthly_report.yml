@@ -8,6 +8,8 @@ on:
 jobs:
   build:
     runs-on: ubuntu-latest
+    # 🔧 เพิ่ม timeout-minutes กันค้างไว้ก่อน (ดูที่มาปัญหาเดียวกันที่ daily_scan.yml)
+    timeout-minutes: 15
     steps:
       - name: Checkout code
         uses: actions/checkout@v3
